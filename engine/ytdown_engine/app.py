@@ -250,6 +250,9 @@ async def api_create_job(body: JobIn, request: Request):
     url = checked_url(body.url)
     req = body.model_dump()
     req["url"] = url
+    if body.mode in ("av", "video") and re.search(r"iPhone|iPod|iPad", request.headers.get("user-agent", ""), re.I):
+        req["photos"] = True
+        req["compat"] = True
     try:
         job = manager.create(url, req)
     except BadRequest as e:
