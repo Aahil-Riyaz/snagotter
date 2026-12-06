@@ -10,6 +10,9 @@ type QA = { q: string; a: string };
 type Page = (typeof geo.pages)[number];
 
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const analytics = process.env.VERCEL === "1"
+  ? '<script defer src="/_vercel/insights/script.js"></script>'
+  : "";
 const today = () => new Date().toISOString().slice(0, 10);
 const url = (slug = "") => `${geo.site}/${slug ? `${slug}/` : ""}`;
 const ld = (data: object) => `<script type="application/ld+json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`;
@@ -82,6 +85,7 @@ function sitePage(p: Page): string {
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <style>${PAGE_CSS}</style>
+${analytics}
 ${data.map(ld).join("\n")}
 </head><body><div class="wrap">
 <header><a class="mark" href="/"><img src="/brand/otter-3d.webp" alt="" width="32" height="32">${esc(geo.name)}</a><a href="/">Open the downloader</a></header>
@@ -157,7 +161,7 @@ export function geoPlugin(): Plugin {
     transformIndexHtml(html) {
       return html
         .replace('<div id="root"></div>', `<div id="root">${homeStatic()}</div>`)
-        .replace("</head>", `  ${ld(faqLd(geo.faq))}\n</head>`);
+        .replace("</head>", `  ${ld(faqLd(geo.faq))}\n${analytics}\n</head>`);
     },
     generateBundle() {
       for (const p of geo.pages) this.emitFile({ type: "asset", fileName: `${p.slug}/index.html`, source: sitePage(p) });
