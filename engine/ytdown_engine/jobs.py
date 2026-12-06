@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -394,14 +395,17 @@ class JobManager:
                 main = self._to_gif(main)
             elif (job.req.get("compat") and job.req.get("mode") in ("av", "video")
                   and main.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")):
-                vcodec, acodec = self._codecs(main)
+                vcodec, acodec, pixels = self._codecs(main)
                 # Only short, up-to-1080p videos: converting 4K or long videos would take too long on a
                 # small server; those stay in their original codec, still in an MP4.
                 w, h = self._probe_size(main)
                 small = (short_side(w, h) or 0) <= 1080 and (info.get("duration") or 0) <= 15 * 60
-                if vcodec and vcodec != "h264" and small:
+                copy_video = vcodec == "h264" and pixels in ("yuv420p", "yuvj420p")
+                fix_instagram = _site_of(job.url) == "instagram" and (
+                    not copy_video or acodec not in (None, "aac") or main.suffix.lower() != ".mp4")
+                if fix_instagram or (vcodec and vcodec != "h264" and small):
                     self._set(job, "converting", percent=None)
-                    main = self._to_h264(main, acodec)
+                    main = self._to_h264(main, acodec, copy_video)
             self._collect_extras(job, main)
             label = self._label(job, info, main)
             final = job.dir / build_filename(info.get("title"), info.get("uploader") or info.get("channel"),
@@ -499,35 +503,31 @@ class JobManager:
         src.unlink(missing_ok=True)
         return dst
 
-    def _codecs(self, path: Path) -> tuple[str | None, str | None]:
-        """(video codec, audio codec) of a finished file, as ffprobe names them."""
+    def _codecs(self, path: Path) -> tuple[str | None, str | None, str | None]:
         exe = doctor.tools()["ffprobe"]["path"]
         if not exe:
-            return None, None
+            return None, None, None
         try:
-            out = subprocess.run([exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name", "-of", "csv=p=0",
-                                  str(path)], capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW)
-        except (OSError, subprocess.SubprocessError):
-            return None, None
-        v = a = None
-        for line in out.stdout.splitlines():
-            name, _, kind = line.partition(",")
-            if kind.strip() == "video" and not v:
-                v = name.strip()
-            elif kind.strip() == "audio" and not a:
-                a = name.strip()
-        return v, a
+            out = subprocess.run([exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name,pix_fmt",
+                                  "-of", "json", str(path)], capture_output=True, text=True, check=True,
+                                 timeout=30, creationflags=_NO_WINDOW)
+            streams = json.loads(out.stdout)["streams"]
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            return None, None, None
+        video = next((s for s in streams if s["codec_type"] == "video"), {})
+        audio = next((s for s in streams if s["codec_type"] == "audio"), {})
+        return video.get("codec_name"), audio.get("codec_name"), video.get("pix_fmt")
 
-    def _to_h264(self, src: Path, acodec: str | None) -> Path:
-        """'Plays everywhere' when the site only offers VP9/AV1: H.264 + AAC in MP4, same resolution."""
+    def _to_h264(self, src: Path, acodec: str | None, copy_video: bool = False) -> Path:
+        """Produce an MP4 and preserve streams that are already compatible."""
         dst = src.with_name(src.stem + ".h264.mp4")
         audio = ["-c:a", "copy"] if acodec == "aac" else ["-c:a", "aac", "-b:a", "192k"]
-        subprocess.run([self._ffmpeg(), "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a?",
-                        # ultrafast + a bitrate cap: about 0.5 s per second of 1080p video on a 2-core server,
-                        # and files near the source size instead of several times bigger.
-                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M",
-                        "-pix_fmt", "yuv420p",
-                        *audio, "-movflags", "+faststart", str(dst)],
+        video = ["-c:v", "copy"] if copy_video else [
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-maxrate", "4M", "-bufsize", "8M",
+            "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
+        ]
+        subprocess.run([self._ffmpeg(), "-v", "error", "-y", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                        *video, "-tag:v", "avc1", *audio, "-movflags", "+faststart", str(dst)],
                        check=True, capture_output=True, timeout=3600, creationflags=_NO_WINDOW)
         src.unlink(missing_ok=True)
         return dst
