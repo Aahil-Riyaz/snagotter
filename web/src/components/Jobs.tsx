@@ -111,7 +111,7 @@ export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSav
             {job.saved_to ? `Saved to ${job.saved_to}` : autoSaved ? `Sent to your browser's downloads${job.size ? `, ${bytes(job.size)}` : ""}.` : `${bytes(job.size)}, ready to save.`}
           </p>
           <div className="row-actions">
-            {isIOS() && <SaveToPhotos id={job.id} filename={job.filename} size={job.size} />}
+            {isIOS() && <SaveToPhotos key={job.id} id={job.id} filename={job.filename} size={job.size} />}
             <a className={cx("btn", isIOS() ? "btn-2" : "btn-1")} href={api.fileUrl(job.id)} download={job.filename ?? true}>
               {isIOS() ? "Save to Files" : autoSaved ? "Download again" : "Save file"}
             </a>
@@ -230,30 +230,58 @@ function SaveToPhotos({ id, filename, size }: { id: string; filename: string | n
   const [file, setFile] = useState<File | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "fallback" | "done">("loading");
   const video = mimeFor(filename).startsWith("video/");
+  const [showHelp, setShowHelp] = useState(false);
   useEffect(() => {
-    if (!navigator.canShare || (size ?? 0) > 1.5 * 1024 ** 3) { setState("fallback"); return; }
-    let live = true;
-    fetch(api.fileUrl(id))
-      .then((r) => (r.ok ? r.blob() : Promise.reject(r.status)))
-      .then((b) => {
-        if (!live) return;
-        const f = new File([b], filename ?? "video.mp4", { type: mimeFor(filename) });
-        if (navigator.canShare({ files: [f] })) { setFile(f); setState("ready"); } else setState("fallback");
-      })
-      .catch(() => live && setState("fallback"));
-    return () => { live = false; };
+    const controller = new AbortController();
+    let root: FileSystemDirectoryHandle | undefined;
+    const temp = `snagotter-${crypto.randomUUID()}`;
+    let disposed = false;
+    const clean = () => root?.removeEntry(temp, { recursive: true }).catch(() => {});
+    async function prepare() {
+      if (!navigator.share) throw new Error("File sharing unavailable");
+      const response = await fetch(api.fileUrl(id), { signal: controller.signal });
+      if (!response.ok) throw new Error("Download unavailable");
+      const name = filename ?? "video.mp4";
+      let contents: Blob;
+      // Stream larger videos to browser storage instead of holding a second video in memory.
+      if ((size ?? 0) > 64 * 1024 ** 2 && response.body && navigator.storage?.getDirectory) {
+        root = await navigator.storage.getDirectory();
+        const dir = await root.getDirectoryHandle(temp, { create: true });
+        const handle = await dir.getFileHandle(name, { create: true });
+        if (typeof handle.createWritable === "function") {
+          const writer = await handle.createWritable();
+          await response.body.pipeTo(writer, { signal: controller.signal });
+          contents = await handle.getFile();
+        } else {
+          contents = await response.blob();
+        }
+      } else {
+        contents = await response.blob();
+      }
+      const f = new File([contents], name, { type: mimeFor(name) });
+      if (navigator.canShare && !navigator.canShare({ files: [f] })) throw new Error("Unsupported file");
+      if (!disposed) { setFile(f); setState("ready"); }
+    }
+    prepare().catch(() => { if (!disposed) setState("fallback"); }).finally(() => { if (disposed) void clean(); });
+    return () => { disposed = true; controller.abort(); void clean(); };
   }, [id, filename, size]);
-  if (state === "fallback") return null;
   const share = async () => {
-    if (!file) return;
+    if (!file || state === "fallback") { setShowHelp(true); return; }
     try {
       await navigator.share({ files: [file] });
       setState("done");
-    } catch { /* closed the sheet */ }
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) setShowHelp(true);
+    }
   };
   return (
-    <button className="btn btn-1" onClick={share} disabled={state === "loading"}>
-      {state === "loading" ? "Preparing…" : state === "done" ? "Share again" : video ? "Save to Photos" : "Save or share"}
-    </button>
+    <>
+      <button className="btn btn-1" onClick={share} disabled={state === "loading"}>
+        {state === "loading" ? (video ? "Preparing for Photos…" : "Preparing…") : state === "done" ? "Share again" : video ? "Save to Photos" : "Save or share"}
+      </button>
+      {showHelp && <p className="small" role="status">{video
+        ? "Tap Save to Files, then open the downloaded video in Files and choose Share → Save Video."
+        : "Tap Save to Files, then open the downloaded file in Files to share it."}</p>}
+    </>
   );
 }
