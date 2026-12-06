@@ -69,7 +69,7 @@ _RULES: list[tuple[str, re.Pattern]] = [
     ("unavailable", re.compile(r"private video|video (is )?unavailable|this video is no longer|has been removed|does not exist|no longer available|account.*terminated|http error 404|not found|post (was|has been) deleted|this content isn.?t available", re.I)),
     ("unsupported", re.compile(r"unsupported url|does not have an? \w+ tab|no video formats found|there is no video|no media found|no video could be found|requested format is not available", re.I)),
     ("too_large", re.compile(r"file is larger than max-filesize|larger than max|exceeds the maximum", re.I)),
-    ("network", re.compile(r"unable to download webpage|timed out|connection (reset|refused|aborted)|getaddrinfo|name or service not known|network is unreachable|temporary failure in name resolution|ssl|remote end closed", re.I)),
+    ("network", re.compile(r"\d+ bytes missing|unable to download webpage|timed out|connection (reset|refused|aborted)|getaddrinfo|name or service not known|network is unreachable|temporary failure in name resolution|ssl|remote end closed", re.I)),
     ("disk_full", re.compile(r"no space left|disk full|errno 28", re.I)),
 ]
 
