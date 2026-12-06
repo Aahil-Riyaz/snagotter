@@ -394,16 +394,16 @@ class JobManager:
                 self._set(job, "converting", percent=None)
                 main = self._to_gif(main)
             elif (job.req.get("compat") and job.req.get("mode") in ("av", "video")
-                  and main.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov")):
+                  and (job.req.get("photos") or main.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov"))):
                 vcodec, acodec, pixels = self._codecs(main)
                 # Only short, up-to-1080p videos: converting 4K or long videos would take too long on a
                 # small server; those stay in their original codec, still in an MP4.
                 w, h = self._probe_size(main)
                 small = (short_side(w, h) or 0) <= 1080 and (info.get("duration") or 0) <= 15 * 60
                 copy_video = vcodec == "h264" and pixels in ("yuv420p", "yuvj420p")
-                fix_instagram = _site_of(job.url) == "instagram" and (
+                needs_mp4 = (job.req.get("photos") or _site_of(job.url) == "instagram") and (
                     not copy_video or acodec not in (None, "aac") or main.suffix.lower() != ".mp4")
-                if fix_instagram or (vcodec and vcodec != "h264" and small):
+                if needs_mp4 or (vcodec and vcodec != "h264" and small):
                     self._set(job, "converting", percent=None)
                     main = self._to_h264(main, acodec, copy_video)
             self._collect_extras(job, main)
