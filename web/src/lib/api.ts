@@ -244,10 +244,25 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+async function resolveFacebookShare(url: string): Promise<string> {
+  const share = url.match(/^https?:\/\/(?:(?:www|m|web)\.)?facebook\.com\/share\/([rv]\/[A-Za-z0-9_-]{1,128})\/?(?:[?#].*)?$/i);
+  if (!share) return url;
+  try {
+    const response = await fetch(`/api/facebook-share?share=${encodeURIComponent(share[1])}`);
+    if (response.ok) {
+      const result = await response.json();
+      if (typeof result.url === "string") return result.url;
+    }
+  } catch {
+    // Self-hosted frontends can still pass the original link to their engine.
+  }
+  return url;
+}
+
 export const api = {
   doctor: () => call<Doctor>("/api/doctor"),
-  info: (url: string) => call<Media>("/api/info", { method: "POST", body: JSON.stringify({ url }) }),
-  createJob: (req: JobRequest) => call<{ job_id: string; job: JobSnap }>("/api/jobs", { method: "POST", body: JSON.stringify(req) }),
+  info: async (url: string) => call<Media>("/api/info", { method: "POST", body: JSON.stringify({ url: await resolveFacebookShare(url) }) }),
+  createJob: async (req: JobRequest) => call<{ job_id: string; job: JobSnap }>("/api/jobs", { method: "POST", body: JSON.stringify({ ...req, url: await resolveFacebookShare(req.url) }) }),
   cancel: (id: string) => call<{ ok: boolean }>(`/api/jobs/${id}`, { method: "DELETE" }),
   save: (id: string) => call<JobSnap>(`/api/jobs/${id}/save`, { method: "POST" }),
   update: (channel?: "stable" | "nightly") =>
