@@ -8,7 +8,7 @@ case "${YTDOWN_AUTOUPDATE:-off}" in
 esac
 root="${HOME}/.local/share/ytdown-updates"
 mkdir -p "$root"
-previous=$(readlink -f "$root/current" || true)
+previous=$(readlink "$root/current" || true)
 if [ -d "$previous" ]; then export PYTHONPATH="$previous${PYTHONPATH:+:$PYTHONPATH}"; fi
 stage=$(mktemp -d "$root/candidate.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
