@@ -265,9 +265,10 @@ export function Handles() {
 
 // Only one completed file is retained when switching between queue items.
 let latest: { url: string; file: File } | undefined;
-const PART = 16 * 1024 * 1024;
+const MAX_PART = 32 * 1024 * 1024;
+const LANES = 4;
 
-function useDeviceFile(job: JobSnap | null) {
+function useDeviceFile(job: (JobSnap & { parallel_ranges?: boolean }) | null) {
   const url = job ? api.fileUrl(job.id) : "";
   const size = job?.size ?? 0;
   const filename = job?.filename;
@@ -275,6 +276,8 @@ function useDeviceFile(job: JobSnap | null) {
   const [loaded, setLoaded] = useState(0);
   const [error, setError] = useState<"expired" | "network" | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [single, setSingle] = useState(false);
+  const supportsRanges = job?.parallel_ranges === true;
   const parts = useRef<Blob[]>([]);
 
   useEffect(() => {
@@ -283,22 +286,44 @@ function useDeviceFile(job: JobSnap | null) {
     const controller = new AbortController();
     const { signal } = controller;
     const chunks = parts.current;
-    const ranged = size > 2 * PART;
-    const count = ranged ? Math.ceil(size / PART) : 1;
+    // Balance the last batch too. A 111 MB video takes four equal requests.
+    const ranged = !single && size > 16 * 1024 * 1024;
+    const count = ranged ? LANES * Math.ceil(size / (MAX_PART * LANES)) : 1;
+    const partSize = Math.ceil(size / count);
     const progress = Array.from({ length: count }, (_, i) => chunks[i]?.size ?? 0);
     const report = () => setLoaded(progress.reduce((a, b) => a + b, 0));
     report();
 
-    // Check the first response before starting parallel requests. An older
-    // server can ignore Range and send the entire MP4 in a single response.
+    // Current engines advertise range support in the ready event. On older
+    // engines wait only for the first 206 headers, never for a full part.
+    let parallel = ranged && (supportsRanges || (!!chunks[0] && chunks[0].size !== size));
+    let startLanes: () => void;
+    const headers = new Promise<void>((resolve) => { startLanes = resolve; });
     function read(i: number, range: boolean) {
       return new Promise<Blob>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
-        const start = i * PART;
-        const end = Math.min(size, start + PART);
+        const start = i * partSize;
+        const end = Math.min(size, start + partSize);
         xhr.open("GET", url);
         if (range) xhr.setRequestHeader("Range", `bytes=${start}-${end - 1}`);
         xhr.responseType = "blob";
+        xhr.onreadystatechange = () => {
+          if (xhr.readyState !== XMLHttpRequest.HEADERS_RECEIVED) return;
+          if (range && xhr.status === 206) {
+            const match = /^content-range:\s*([^\r\n]+)/im.exec(xhr.getAllResponseHeaders());
+            if (match && match[1].trim() !== `bytes ${start}-${end - 1}/${size}`) {
+              xhr.abort();
+              return;
+            }
+            if (i === 0) {
+              parallel = true;
+              startLanes();
+            }
+          } else if (xhr.status === 200 && (parallel || i !== 0)) {
+            reject("unsupported");
+            xhr.abort();
+          }
+        };
         let timer = 0;
         const abort = () => xhr.abort();
         signal.addEventListener("abort", abort, { once: true });
@@ -319,7 +344,7 @@ function useDeviceFile(job: JobSnap | null) {
         xhr.onload = () => {
           const body: Blob | null = xhr.response;
           if (xhr.status === 404 || xhr.status === 410) return reject("expired");
-          const whole = xhr.status === 200 && i === 0;
+          const whole = xhr.status === 200 && i === 0 && !parallel;
           const partial = range && xhr.status === 206;
           if (!body?.size || (!partial && !whole) || (size && body.size !== (whole ? size : end - start))
               || (mimeFor(filename) === "video/mp4" && body.type && !body.type.startsWith("video/mp4"))) {
@@ -337,29 +362,30 @@ function useDeviceFile(job: JobSnap | null) {
       try {
         chunks[i] = await read(i, ranged);
       } catch (reason) {
-        if (signal.aborted || reason === "expired" || !navigator.onLine) throw reason;
+        if (signal.aborted || reason === "expired" || reason === "unsupported" || !navigator.onLine) throw reason;
         // A failed first range can be a network that disallows Range headers.
-        chunks[i] = await read(i, ranged && i !== 0);
+        chunks[i] = await read(i, ranged && (parallel || i !== 0));
       }
       progress[i] = chunks[i].size;
       if (!signal.aborted) report();
     }
 
     async function run() {
-      await part(0);
+      const first = part(0);
+      if (!parallel) await Promise.race([first, headers]);
       if (signal.aborted) return;
-      if (ranged && chunks[0].size !== size) {
+      if (ranged && parallel) {
         let next = 1;
         const worker = async () => {
           while (!signal.aborted && next < count) await part(next++);
         };
-        await Promise.all([worker(), worker(), worker()]);
+        await Promise.all([first.then(worker), ...Array.from({ length: LANES - 1 }, worker)]);
       }
       if (signal.aborted) return;
       const video = mimeFor(filename) === "video/mp4";
       const stem = filename?.replace(/\.[^.]+$/, "").replace(/[^\p{L}\p{N}-]+/gu, " ").slice(0, 64).trim();
       const name = video ? (stem || "SnagOtter") + ".mp4" : filename || "SnagOtter";
-      const result = new File(chunks, name, { type: mimeFor(name) });
+      const result = new File(chunks[0].size === size ? [chunks[0]] : chunks, name, { type: mimeFor(name) });
       if (!result.size || (size && result.size !== size)) throw new Error("Incomplete transfer");
       latest = { url, file: result };
       parts.current = [];
@@ -368,10 +394,17 @@ function useDeviceFile(job: JobSnap | null) {
     run().catch((reason) => {
       if (signal.aborted) return;
       controller.abort();
+      if (reason === "unsupported" && ranged) {
+        // A proxy stripped Range. Cancel the extra responses before their
+        // bodies arrive and fall back to a single whole-file request.
+        parts.current = [];
+        setSingle(true);
+        return;
+      }
       setError(reason === "expired" ? "expired" : "network");
     });
     return () => controller.abort();
-  }, [url, size, filename, attempt, file]);
+  }, [url, size, filename, attempt, file, single, supportsRanges]);
 
   const percent = size ? Math.min(99, Math.floor(100 * loaded / size)) : 0;
   return { file, loaded, percent, error, retry: () => { setError(null); setAttempt((n) => n + 1); } };
