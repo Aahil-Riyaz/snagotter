@@ -1,7 +1,7 @@
 import { Fragment, useId, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import type { AudioFormat, Group, JobRequest, SingleMedia, Size, Variant } from "../lib/api";
-import { bytes, cx, parseTime, previewName } from "../lib/util";
+import { bytes, cx, isIOS, parseTime, previewName } from "../lib/util";
 
 // ------------------------------------------------------------------ selection model
 
@@ -33,20 +33,34 @@ export const CONVERSIONS: { id: AudioChoice; name: string; codec: "mp3" | "m4a" 
 export function hasH264(m: SingleMedia) {
   return m.video.some((g) => g.variants.some((v) => v.codec === "H.264"));
 }
-const allowed = (m: SingleMedia, s: Sel) => (v: Variant) => !(s.compat && hasH264(m)) || v.codec === "H.264";
-export const groupEnabled = (m: SingleMedia, s: Sel, g: Group) => g.variants.some(allowed(m, s));
+function choices(m: SingleMedia, s: Sel, g: Group) {
+  const variants = g.variants.filter((v) => !(s.compat && hasH264(m)) || v.codec === "H.264");
+  if (!isIOS()) return variants;
+  // Each row has just one possible output on iOS. Prefer an already combined
+  // file, then native AVC. The engine verifies the actual streams before delivery.
+  const direct = variants.find((v) => v.muxed && v.container === "mp4" && !v.watermarked);
+  return direct ? [direct] : variants.slice(0, 1);
+}
+export const groupEnabled = (m: SingleMedia, s: Sel, g: Group) => choices(m, s, g).length > 0;
 
 export function pickVariant(m: SingleMedia, s: Sel, g: Group): Variant | null {
-  const ok = g.variants.filter(allowed(m, s));
+  const ok = choices(m, s, g);
   return ok.find((v) => v.codec === s.codec) ?? ok[0] ?? null;
 }
 
 export function defaultSel(m: SingleMedia, compat: boolean, mode: Sel["mode"]): Sel {
+  if (isIOS()) { compat = true; mode = "av"; }
   const s: Sel = {
     mode: !m.video.length ? "audio" : mode === "audio" && !m.has_audio ? "av" : mode, compat, groupKey: null, codec: null, audio: "original",
     subs: null, thumb: false, trim: { start: "", end: "" }, embedMeta: true, gif: false,
   };
-  const g = m.video.find((x) => groupEnabled(m, s, x));
+  const groups = m.video.filter((x) => groupEnabled(m, s, x));
+  const limit = (m.duration ?? 0) >= 900 ? 720 : 1080;
+  const mobile = groups.filter((x) => !x.hdr && (x.height ?? 0) <= limit);
+  const g = isIOS()
+    ? mobile.find((x) => ((x.height ?? 0) >= 720 || x.label === "HD") && pickVariant(m, s, x)?.muxed)
+      ?? mobile[0] ?? groups[0]
+    : groups[0];
   s.groupKey = g?.key ?? null;
   s.codec = g ? pickVariant(m, s, g)?.codec ?? null : null;
   return s;
@@ -89,7 +103,7 @@ export function resolve(m: SingleMedia, s: Sel): Resolved {
     thumbnail: s.mode !== "audio" && s.thumb,
     trim: tr && tr !== "invalid" ? tr : null,
     embed_meta: s.embedMeta,
-    gif: s.mode !== "audio" && s.gif,
+    gif: !isIOS() && s.mode !== "audio" && s.gif,
   };
   const base = { url: m.url, title: m.title, options: opts } as const;
   const bad: Resolved = { ok: false, req: null, button: "Pick a format", short: "", detail: "", size: "", rows: [], filename: "", note: null, trimError: tr === "invalid" };
@@ -131,8 +145,8 @@ export function resolve(m: SingleMedia, s: Sel): Resolved {
   const videoOnly = s.mode === "video";
   const gif = !!opts.gif;
   // Plays everywhere on a site without H.264 (Instagram Reels are VP9-only): the engine converts to H.264.
-  const convert = s.compat && !gif && !hasH264(m) && (v.codec === "VP9" || v.codec === "AV1");
-  const container = gif ? "gif" : videoOnly ? (convert ? "mp4" : v.muxed ? v.container : v.source_ext ?? v.container) : s.compat ? "mp4" : v.container;
+  const convert = s.compat && !gif && v.codec !== "H.264" && (isIOS() || v.codec === "VP9" || v.codec === "AV1");
+  const container = isIOS() ? "mp4" : gif ? "gif" : videoOnly ? (convert ? "mp4" : v.muxed ? v.container : v.source_ext ?? v.container) : s.compat ? "mp4" : v.container;
   const sz = sizeText(gif ? null : videoOnly ? v.size_v : v.size_av, scale);
   const label = gif ? "GIF" : videoOnly ? `${g.label}, no audio` : g.label;
   const fps = g.fps ? `${g.fps}` : "";
@@ -151,11 +165,11 @@ export function resolve(m: SingleMedia, s: Sel): Resolved {
     ok: tr !== "invalid", trimError: tr === "invalid", req,
     button: `Download ${what}${gif ? "" : ` · ${sz.text}`}`,
     short: `${g.res ?? g.label}${fps} ${gif ? "GIF" : container.toUpperCase()}`,
-    detail: videoOnly ? `${v.codec}, no audio` : `${v.codec === "Original" ? "Site's own file" : v.codec}${v.audio_codec ? ` + ${v.audio_codec === "Unknown" ? "audio" : v.audio_codec}` : ", no sound"}`,
+    detail: isIOS() ? `H.264${!videoOnly && v.audio_codec ? " + AAC" : ""}` : videoOnly ? `${v.codec}, no audio` : `${v.codec === "Original" ? "Site's own file" : v.codec}${v.audio_codec ? ` + ${v.audio_codec === "Unknown" ? "audio" : v.audio_codec}` : ", no sound"}`,
     size: sz.text,
     rows: [
-      ["Video", `${v.codec} · ${res}${fps}`],
-      ["Audio", videoOnly || gif ? "None" : audioLabel(m, v)],
+      ["Video", `${isIOS() ? "H.264" : v.codec} · ${res}${fps}`],
+      ["Audio", videoOnly || gif ? "None" : isIOS() && v.audio_codec ? "AAC" : audioLabel(m, v)],
       ["Size", gif ? "depends on length" : sz.text],
       ["Re-encoding", gif ? "Yes, to GIF" : convert ? "Yes, to H.264 so it plays everywhere" : "None"],
     ],
@@ -175,12 +189,13 @@ function audioLabel(m: SingleMedia, v: Variant): string {
 export function Controls({ m, s, set }: { m: SingleMedia; s: Sel; set: (p: Partial<Sel>) => void }) {
   const modes: [Sel["mode"], string][] = [["av", "Video + audio"], ["video", "Video only"], ["audio", "Audio only"]];
   const noVideo = !m.video.length;
+  const audioOnly = m.has_audio && (!isIOS() || noVideo);
   const hasH = hasH264(m);
   const refs = useRef<(HTMLButtonElement | null)[]>([]);
   return (
     <div className="controls">
       <div className="seg" role="radiogroup" aria-label="What to download">
-        {modes.map(([k, label], i) => ((noVideo && k !== "audio") || (k === "audio" && !m.has_audio)) ? null : (
+        {modes.map(([k, label], i) => ((noVideo && k !== "audio") || (k === "audio" && !audioOnly)) ? null : (
           <button
             key={k}
             ref={(el) => { refs.current[i] = el; }}
@@ -191,7 +206,7 @@ export function Controls({ m, s, set }: { m: SingleMedia; s: Sel; set: (p: Parti
             onKeyDown={(e) => {
               if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
               e.preventDefault();
-              const order = noVideo ? [2] : m.has_audio ? [0, 1, 2] : [0, 1];
+              const order = noVideo ? [2] : audioOnly ? [0, 1, 2] : [0, 1];
               const at = order.indexOf(i);
               const next = order[(at + (e.key === "ArrowRight" ? 1 : order.length - 1)) % order.length];
               set({ mode: modes[next][0] });
@@ -202,7 +217,7 @@ export function Controls({ m, s, set }: { m: SingleMedia; s: Sel; set: (p: Parti
           </button>
         ))}
       </div>
-      {s.mode !== "audio" && (
+      {s.mode !== "audio" && !isIOS() && (
         <>
           <button className="toggle" role="switch" aria-checked={s.compat}
             aria-describedby="compat-help" onClick={() => set({ compat: !s.compat })}>
@@ -252,7 +267,7 @@ export function SpecSheet({ m, s, set, onCommit }: { m: SingleMedia; s: Sel; set
         const sel = s.groupKey === g.key;
         const v = pickVariant(m, s, g) ?? g.variants[0];
         const sz = sizeText(videoOnly ? v.size_v : v.size_av);
-        const container = videoOnly ? (v.source_ext ?? v.container) : s.compat ? "mp4" : v.container;
+        const container = isIOS() ? "mp4" : videoOnly ? (v.source_ext ?? v.container) : s.compat ? "mp4" : v.container;
         const name = `${g.label}${g.res && g.res !== g.label ? ` ${g.res}` : ""}${g.fps ? `, ${g.fps} fps` : ""}${g.hdr ? ", HDR" : ""}`;
         return (
           <div key={g.key} className={cx("row", sel && "sel")}>
@@ -261,7 +276,7 @@ export function SpecSheet({ m, s, set, onCommit }: { m: SingleMedia; s: Sel; set
               className="row-hit"
               role="radio"
               aria-checked={sel}
-              aria-label={`${name}, ${v.codec}, ${container.toUpperCase()}, ${sz.text}`}
+              aria-label={`${name}, ${isIOS() ? "H.264" : v.codec}, ${container.toUpperCase()}, ${sz.text}`}
               tabIndex={sel ? 0 : -1}
               onClick={() => set({ groupKey: g.key, codec: v.codec })}
               onDoubleClick={() => onCommit()}
@@ -270,7 +285,7 @@ export function SpecSheet({ m, s, set, onCommit }: { m: SingleMedia; s: Sel; set
                 else if (e.key === "ArrowUp") { e.preventDefault(); move(g, -1); }
                 else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
                   e.preventDefault();
-                  const ok = g.variants.filter((x) => groupEnabled(m, s, { ...g, variants: [x] }));
+                  const ok = choices(m, s, g);
                   const i = ok.findIndex((x) => x.codec === v.codec);
                   const n = ok[(i + (e.key === "ArrowRight" ? 1 : ok.length - 1)) % ok.length];
                   if (n) set({ codec: n.codec });
@@ -285,13 +300,13 @@ export function SpecSheet({ m, s, set, onCommit }: { m: SingleMedia; s: Sel; set
             </span>
             <span className="mono fps">{g.fps ?? "–"}</span>
             <span className="chips" role="radiogroup" aria-label={`Codec for ${g.label}`}>
-              {g.variants.filter((x) => groupEnabled(m, s, { ...g, variants: [x] })).map((x) => {
+              {choices(m, s, g).map((x) => {
                 return (
                   <button key={x.format_id} className="chip" role="radio" tabIndex={-1}
                     aria-checked={sel && x.codec === v.codec}
                     title={x.watermarked ? "Has the site's watermark" : undefined}
                     onClick={() => set({ groupKey: g.key, codec: x.codec })}>
-                    {x.codec}{x.watermarked ? "·wm" : ""}
+                    {isIOS() ? "H.264" : x.codec}{x.watermarked ? "·wm" : ""}
                   </button>
                 );
               })}
@@ -304,7 +319,7 @@ export function SpecSheet({ m, s, set, onCommit }: { m: SingleMedia; s: Sel; set
       <div className="note">
         {videoOnly ? "Sizes are for the video track alone." : "Sizes include the audio track."}
         {anyApprox ? <> <span className="approx">≈</span> means estimated from bitrate.</> : null}
-        {hiddenByCompat > 0 && s.compat ? ` ${hiddenByCompat} ${hiddenByCompat === 1 ? "quality isn't" : "qualities aren't"} offered in H.264; turn off Plays everywhere to use ${hiddenByCompat === 1 ? "it" : "them"}.` : ""}
+        {isIOS() ? " MP4 for Photos. Some videos need conversion." : hiddenByCompat > 0 && s.compat ? ` ${hiddenByCompat} ${hiddenByCompat === 1 ? "quality isn't" : "qualities aren't"} offered in H.264; turn off Plays everywhere to use ${hiddenByCompat === 1 ? "it" : "them"}.` : ""}
       </div>
     </div>
   );
@@ -363,7 +378,7 @@ export function MoreOptions({ m, s, set, r }: { m: SingleMedia; s: Sel; set: (p:
   const [open, setOpen] = useState(false);
   const id = useId();
   const subsList = [...m.subtitles.manual.map((l) => ({ v: `m:${l}`, t: langName(l) })), ...m.subtitles.auto.map((l) => ({ v: `a:${l}`, t: `${langName(l)} (auto-generated)` }))];
-  const shortClip = (m.duration ?? 999) <= 90;
+  const shortClip = !isIOS() && (m.duration ?? 999) <= 90;
   const summary = s.mode === "audio" ? "Trim, tags and cover art" : `${subsList.length ? "Subtitles, " : ""}thumbnail, trim${shortClip ? ", GIF" : ""}`;
   return (
     <div className="more-wrap">
