@@ -1,7 +1,7 @@
 import type { JobSnap } from "../lib/api";
 import { api } from "../lib/api";
 import type { RecentItem } from "../lib/store";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PLATFORM_NAME, bytes, cx, duration, isIOS, mimeFor, speed } from "../lib/util";
 import { ErrorBlock } from "./Feedback";
 import { SponsorLine } from "./Sponsor";
@@ -44,11 +44,12 @@ const HEAD: Record<JobSnap["status"], string> = {
 export function statusText(j: JobSnap): string {
   if (j.status === "failed") return j.error?.title ?? "Failed";
   if (j.status.startsWith("downloading") && j.percent != null) return `${HEAD[j.status]}, ${Math.floor(j.percent)}%`;
+  if (j.status === "ready" && isIOS()) return "On server";
   if (j.status === "ready") return j.size ? `Ready, ${bytes(j.size)}` : "Ready";
   return HEAD[j.status];
 }
 
-export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSaved }: {
+type CardProps = {
   job: JobSnap;
   meta: JobMeta;
   local: boolean;
@@ -56,9 +57,20 @@ export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSav
   onAgain: () => void;
   onAction: (a: string) => void;
   autoSaved: boolean;
-}) {
+};
+
+export function JobCard(props: CardProps) {
+  return <Card key={props.job.id} {...props} />;
+}
+
+function Card({ job, meta, local, onCancel, onAgain, onAction, autoSaved }: CardProps) {
+  const ios = isIOS();
+  const transfer = useDeviceFile(ios && job.status === "ready" ? job : null);
+  const pending = ios && job.status === "ready" && !transfer.file;
+  const heading = pending ? (transfer.error ? "Transfer interrupted" : "Downloading to device") : HEAD[job.status];
   const steps = stepsFor(job, meta);
   let at = steps.findIndex(([, st]) => st.includes(job.status));
+  if (pending) steps[steps.length - 1] = ["Device", ["ready"]];
   if (job.status === "failed" || job.status === "cancelled") at = -1;
   const live = !["ready", "failed", "cancelled"].includes(job.status);
   const downloading = job.status.startsWith("downloading");
@@ -66,14 +78,14 @@ export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSav
   return (
     <section className="job" aria-labelledby={`jh-${job.id}`}>
       <div className="job-head">
-        <h2 id={`jh-${job.id}`}>{job.status === "failed" ? "Download failed" : HEAD[job.status]}</h2>
+        <h2 id={`jh-${job.id}`}>{job.status === "failed" ? "Download failed" : heading}</h2>
         <span className="mono job-what">{meta.what}</span>
       </div>
 
       {job.status !== "failed" && job.status !== "cancelled" && (
         <ol className="steps" aria-label="Stages">
           {steps.map(([name], i) => (
-            <li key={name} className={cx(i < at && "done", i === at && job.status !== "ready" && "now", job.status === "ready" && "done")}
+            <li key={name} className={cx(i < at && "done", i === at && (pending || job.status !== "ready") && "now", !pending && job.status === "ready" && "done")}
               aria-current={i === at ? "step" : undefined}>
               {name}
             </li>
@@ -104,14 +116,40 @@ export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSav
         </>
       )}
 
-      {job.status === "ready" && (
+      {pending && (
+        <>
+          <div className="bar" role="progressbar" aria-label="Downloading to device"
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={transfer.percent}>
+            <i style={{ width: transfer.percent + "%" }} />
+          </div>
+          <div className="readout mono">
+            <div className="pct">{transfer.percent}%</div>
+            <div>{bytes(transfer.loaded)} / {bytes(job.size)}</div>
+          </div>
+          <div className="job-foot">
+            {transfer.error ? (
+              <>
+                <p className="small" role="alert">{transfer.error === "expired" ? "This download expired." : "The transfer stopped. Retry to resume."}</p>
+                <button className="btn btn-2" onClick={transfer.error === "expired" ? () => onAction("retry") : transfer.retry}>Try again</button>
+              </>
+            ) : (
+              <>
+                <p className="small">Keep SnagOtter open until the file is on your device.</p>
+                <button className="btn btn-2" onClick={onAgain}>Stop transfer</button>
+              </>
+            )}
+          </div>
+        </>
+      )}
+
+      {job.status === "ready" && !pending && (
         <div className="done-block">
           <p className="fname" dir="auto">{job.filename}</p>
           <p className="small" role="status">
             {job.saved_to ? `Saved to ${job.saved_to}` : autoSaved ? `Sent to your browser's downloads${job.size ? `, ${bytes(job.size)}` : ""}.` : `${bytes(job.size)}, ready to save.`}
           </p>
           <div className="row-actions">
-            {isIOS() ? <IOSSave key={job.id} job={job} onExpired={() => onAction("retry")} /> : (
+            {transfer.file ? <IOSSave file={transfer.file} /> : (
               <a className="btn btn-1" href={api.fileUrl(job.id)} download={job.filename ?? true}>
                 {autoSaved ? "Download again" : "Save file"}
               </a>
@@ -134,7 +172,7 @@ export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSav
           <button className="btn btn-2" onClick={onAgain}>Pick a format again</button>
         </div>
       )}
-      <span className="sr" aria-live="polite">{["ready", "failed", "cancelled", "merging", "converting"].includes(job.status) ? statusText(job) : ""}</span>
+      <span className="sr" aria-live="polite">{pending ? heading : ["ready", "failed", "cancelled", "merging", "converting"].includes(job.status) ? statusText(job) : ""}</span>
     </section>
   );
 }
@@ -225,121 +263,150 @@ export function Handles() {
   );
 }
 
-/** Use WebKit's native blob download. No temporary filesystem, JS byte arrays
- * or extra trip to the server when switching between Photos and Files. */
-function IOSSave({ job, onExpired }: { job: JobSnap; onExpired: () => void }) {
-  const { id, filename, size } = job;
-  const video = mimeFor(filename) === "video/mp4";
-  const url = api.fileUrl(id);
-  const [file, setFile] = useState<File | null>(null);
-  const [percent, setPercent] = useState(0);
-  const [problem, setProblem] = useState<"download" | "expired" | "share" | null>(null);
-  const [attempt, setAttempt] = useState(0);
-  const supported = typeof navigator.share === "function";
-  useEffect(() => {
-    if (!supported) return;
-    let disposed = false;
-    let xhr: XMLHttpRequest;
-    let timer = 0;
-    let retries = 0;
-    let lastProgress = Date.now();
-    function start() {
-      if (disposed) return;
-      setPercent(0);
-      lastProgress = Date.now();
-      xhr = new XMLHttpRequest();
-      xhr.open("GET", url);
-      xhr.responseType = "blob";
-      const failed = () => {
-        clearTimeout(timer);
-        if (disposed) return;
-        if (xhr.status === 404 || xhr.status === 410) setProblem("expired");
-        else if (retries++ === 0 && navigator.onLine) timer = window.setTimeout(start, 800);
-        else setProblem("download");
-      };
-      function watchdog() {
-        clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          xhr.abort();
-          failed();
-        }, 45000);
-      }
-      xhr.onprogress = (e) => {
-        lastProgress = Date.now();
-        watchdog();
-        const total = e.total || size;
-        if (total) setPercent(Math.min(99, Math.floor(100 * e.loaded / total)));
-      };
-      xhr.onerror = xhr.ontimeout = failed;
-      xhr.onload = () => {
-        clearTimeout(timer);
-        if (disposed) return;
-        const blob = xhr.response as Blob | null;
-        if (xhr.status !== 200 || !blob?.size || (size && blob.size !== size) ||
-            (video && blob.type && !blob.type.startsWith("video/mp4"))) return failed();
-        try {
-          // Keep a single, unambiguous extension for the iOS share sheet.
-          const stem = filename?.replace(/\.[^.]+$/, "").replace(/[^\p{L}\p{N}-]+/gu, " ").slice(0, 64).trim();
-          const name = video ? (stem || "SnagOtter") + ".mp4" : filename || "SnagOtter";
-          setFile(new File([blob], name, { type: mimeFor(name) }));
-        } catch { setProblem("download"); }
-      };
-      watchdog();
-      xhr.send();
-    }
-    function resume() {
-      if (!document.hidden && xhr.readyState !== XMLHttpRequest.DONE && Date.now() - lastProgress > 15000) {
-        clearTimeout(timer);
-        xhr.abort();
-        start();
-      }
-    }
-    start();
-    document.addEventListener("visibilitychange", resume);
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      document.removeEventListener("visibilitychange", resume);
-      xhr.abort();
-    };
-  }, [url, filename, size, video, supported, attempt]);
+// Only one completed file is retained when switching between queue items.
+let latest: { url: string; file: File } | undefined;
+const PART = 16 * 1024 * 1024;
 
-  // Share directly inside the tap. Waiting for a network operation first loses
-  // the user activation required by WebKit, especially in standalone mode.
+function useDeviceFile(job: JobSnap | null) {
+  const url = job ? api.fileUrl(job.id) : "";
+  const size = job?.size ?? 0;
+  const filename = job?.filename;
+  const [file, setFile] = useState<File | null>(() => latest?.url === url ? latest.file : null);
+  const [loaded, setLoaded] = useState(0);
+  const [error, setError] = useState<"expired" | "network" | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const parts = useRef<Blob[]>([]);
+
+  useEffect(() => {
+    if (!url || file) return;
+    latest = undefined;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const chunks = parts.current;
+    const ranged = size > 2 * PART;
+    const count = ranged ? Math.ceil(size / PART) : 1;
+    const progress = Array.from({ length: count }, (_, i) => chunks[i]?.size ?? 0);
+    const report = () => setLoaded(progress.reduce((a, b) => a + b, 0));
+    report();
+
+    // Check the first response before starting parallel requests. An older
+    // server can ignore Range and send the entire MP4 in a single response.
+    function read(i: number, range: boolean) {
+      return new Promise<Blob>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const start = i * PART;
+        const end = Math.min(size, start + PART);
+        xhr.open("GET", url);
+        if (range) xhr.setRequestHeader("Range", `bytes=${start}-${end - 1}`);
+        xhr.responseType = "blob";
+        let timer = 0;
+        const abort = () => xhr.abort();
+        signal.addEventListener("abort", abort, { once: true });
+        const reset = () => {
+          clearTimeout(timer);
+          timer = window.setTimeout(abort, 45000);
+        };
+        xhr.onloadend = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", abort);
+        };
+        xhr.onprogress = (e) => {
+          reset();
+          progress[i] = e.loaded;
+          if (!signal.aborted) report();
+        };
+        xhr.onerror = xhr.onabort = xhr.ontimeout = () => reject("network");
+        xhr.onload = () => {
+          const body: Blob | null = xhr.response;
+          if (xhr.status === 404 || xhr.status === 410) return reject("expired");
+          const whole = xhr.status === 200 && i === 0;
+          const partial = range && xhr.status === 206;
+          if (!body?.size || (!partial && !whole) || (size && body.size !== (whole ? size : end - start))
+              || (mimeFor(filename) === "video/mp4" && body.type && !body.type.startsWith("video/mp4"))) {
+            return reject("network");
+          }
+          resolve(body);
+        };
+        reset();
+        xhr.send();
+      });
+    }
+
+    async function part(i: number) {
+      if (chunks[i] || signal.aborted) return;
+      try {
+        chunks[i] = await read(i, ranged);
+      } catch (reason) {
+        if (signal.aborted || reason === "expired" || !navigator.onLine) throw reason;
+        // A failed first range can be a network that disallows Range headers.
+        chunks[i] = await read(i, ranged && i !== 0);
+      }
+      progress[i] = chunks[i].size;
+      if (!signal.aborted) report();
+    }
+
+    async function run() {
+      await part(0);
+      if (signal.aborted) return;
+      if (ranged && chunks[0].size !== size) {
+        let next = 1;
+        const worker = async () => {
+          while (!signal.aborted && next < count) await part(next++);
+        };
+        await Promise.all([worker(), worker(), worker()]);
+      }
+      if (signal.aborted) return;
+      const video = mimeFor(filename) === "video/mp4";
+      const stem = filename?.replace(/\.[^.]+$/, "").replace(/[^\p{L}\p{N}-]+/gu, " ").slice(0, 64).trim();
+      const name = video ? (stem || "SnagOtter") + ".mp4" : filename || "SnagOtter";
+      const result = new File(chunks, name, { type: mimeFor(name) });
+      if (!result.size || (size && result.size !== size)) throw new Error("Incomplete transfer");
+      latest = { url, file: result };
+      parts.current = [];
+      setFile(result);
+    }
+    run().catch((reason) => {
+      if (signal.aborted) return;
+      controller.abort();
+      setError(reason === "expired" ? "expired" : "network");
+    });
+    return () => controller.abort();
+  }, [url, size, filename, attempt, file]);
+
+  const percent = size ? Math.min(99, Math.floor(100 * loaded / size)) : 0;
+  return { file, loaded, percent, error, retry: () => { setError(null); setAttempt((n) => n + 1); } };
+}
+
+function IOSSave({ file }: { file: File }) {
+  const [fallback, setFallback] = useState(() => typeof navigator.share !== "function");
+  const [preview, setPreview] = useState(false);
+  const [localUrl, setLocalUrl] = useState("");
+  const video = file.type === "video/mp4";
+  useEffect(() => {
+    const url = URL.createObjectURL(file);
+    setLocalUrl(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  // iOS owns both destinations. Invoke share in the same tap, with the
+  // already-complete file. Never navigate the PWA to the engine's domain.
   const share = async () => {
-    if (!file) return;
     try {
       await navigator.share({ files: [file] });
-      setProblem(null);
-    } catch (error) {
-      if ((error as Error)?.name !== "AbortError") setProblem("share");
+    } catch (e) {
+      if ((e as Error)?.name !== "AbortError") setFallback(true);
     }
   };
-  if (problem === "expired") return <button className="btn btn-1" onClick={onExpired}>File expired · Prepare again</button>;
-  const label = video ? "Save to Photos" : "Save or share";
-  const preview = <a className={supported ? "btn btn-2" : "btn btn-1"} href={url + "?inline=true"} target="_blank" rel="noopener">
-    {supported ? "Open video" : "Open video for Photos"}
-  </a>;
-  const download = <a className="btn btn-2" href={url} target="_blank" rel="noopener" download={filename ?? true}>Save to Files</a>;
   return (
     <>
-      {supported && (problem === "download" ? (
-        <button className="btn btn-1" onClick={() => { setProblem(null); setAttempt((v) => v + 1); }}>
-          Retry {label}
-        </button>
-      ) : (
-        <button className="btn btn-1" onClick={share} disabled={!file}>
-          {file ? label : `${label} · ${percent}%`}
-        </button>
-      ))}
-      {file && video && !problem ? (
-        <button className="btn btn-2" onClick={share}>Save to Files</button>
-      ) : download}
-      {video && preview}
+      {!fallback && <button className="btn btn-1" onClick={share}>{video ? "Save to Photos" : "Save or share"}</button>}
+      {fallback ? (
+        localUrl && <a className="btn btn-2" download={file.name} href={localUrl}>Save to Files</a>
+      ) : video && <button className="btn btn-2" onClick={share}>Save to Files</button>}
+      {video && <button className="btn btn-2" onClick={() => setPreview(!preview)}>{preview ? "Close video" : "Open video"}</button>}
+      {preview && localUrl && <video src={localUrl} controls playsInline style={{ width: "100%" }} />}
       <p className="small" role="status">
-        {problem || !supported
-          ? video ? "Open the video and use Share → Save Video, or save the MP4 to Files." : "Use Save to Files to download the file."
-          : !file ? "Downloading to this device. Keep SnagOtter open."
+        {fallback ? "Sharing unavailable. Save the file locally and open it in Files."
           : video ? "Choose Save Video for Photos or Save to Files in the share sheet." : "Choose Save to Files in the share sheet."}
       </p>
     </>
