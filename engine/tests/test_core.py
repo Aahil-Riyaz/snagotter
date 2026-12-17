@@ -403,3 +403,101 @@ def test_tor_sites_get_fresh_circuits(tmp_path, monkeypatch):
     assert a != b and a.startswith("socks5://r") and a.endswith(":x@tor:9050")
     assert base_opts(s, CookieStore(), tmp_path, "https://youtu.be/x")["proxy"] == "socks5://warp:1080"
     assert attempts_for(s, tt) == 3 and attempts_for(s, "https://youtu.be/x") == 1
+
+
+def dubbed_video():
+    return {
+        "id": "test", "title": "Audio test", "duration": 10,
+        "formats": [
+            {"format_id": "137", "vcodec": "avc1.640028", "acodec": "none", "height": 1080, "ext": "mp4"},
+            {"format_id": "140-0", "language": "fr", "language_preference": 5, "abr": 130, "tbr": 130,
+             "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a"},
+            {"format_id": "140-1", "language": "en", "language_preference": 10, "abr": 128, "tbr": 128,
+             "vcodec": "none", "acodec": "mp4a.40.2", "ext": "m4a"},
+            {"format_id": "251", "language": "hi", "abr": 160, "vcodec": "none", "acodec": "opus", "ext": "webm"},
+        ],
+    }
+
+
+def test_original_language_before_bitrate_and_codec():
+    data = dubbed_video()
+    media = formats.build_media(data, "https://youtu.be/test")
+    assert [a["language"] for a in media["audio"]] == ["en"]
+    assert media["video"][0]["variants"][0]["audio_id"] == "140-1"
+    data["formats"][2]["language"] = "es"
+    assert formats.build_media(data, "https://youtu.be/test")["audio"][0]["language"] == "es"
+
+
+def test_original_caption_language_and_muxed_dub():
+    data = dubbed_video()
+    data["formats"][2].pop("language_preference")
+    data["automatic_captions"] = {"hi-orig": []}
+    data["formats"].append(dict(data["formats"][0], format_id="18", language="fr", acodec="mp4a"))
+    media = formats.build_media(data, "https://youtu.be/test")
+    assert media["video"][0]["variants"][0]["audio_id"] == "251"
+    assert [a["language"] for a in media["audio"]] == ["hi"]
+
+
+@pytest.mark.parametrize("selector", ["137+140-0/137+ba/b", "bv*+ba/b", "ba/b"])
+def test_yt_dlp_reselection_rejects_stale_dub(selector):
+    import yt_dlp
+    from ytdown_engine.jobs import OriginalAudio
+    data = dubbed_video()
+    for f in data["formats"]:
+        f["url"] = "https://example.com/" + f["format_id"]
+    with yt_dlp.YoutubeDL({"format": selector, "quiet": True}, auto_init=False) as ydl:
+        ydl.add_post_processor(OriginalAudio(ydl), when="pre_process")
+        selected = ydl.process_ie_result(data, download=False)
+    assert selected["format_id"].split("+")[-1] == "140-1"
+
+
+def test_recent_metadata_single_use_excludes_credentials_and_expired(tmp_path, monkeypatch):
+    from ytdown_engine.jobs import CookieStore, Job, JobManager
+    from ytdown_engine.settings import Settings
+    import time
+    url = "https://youtu.be/test"
+    manager = JobManager(Settings(mode="hosted", temp_dir=str(tmp_path)), CookieStore())
+    req = {"mode": "av", "format_id": "137", "audio_id": "140-1"}
+    job = Job(url, req, formats.build_plan(req), tmp_path)
+    try:
+        manager.remember(url, dubbed_video(), {"cookiefile": "private.txt"})
+        assert manager._take_recent(job) is None
+        manager.remember(url, dubbed_video(), {})
+        assert [f["format_id"] for f in manager._take_recent(job)["formats"]] == ["137", "140-1"]
+        assert manager._take_recent(job) is None
+        manager.remember(url, dubbed_video(), {})
+        now = time.monotonic()
+        monkeypatch.setattr(time, "monotonic", lambda: now + 125)
+        assert manager._take_recent(job) is None
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize("ua,photos", [("iPhone", False), ("Macintosh", True)])
+def test_photos_guard_and_range_preview(tmp_path, monkeypatch, ua, photos):
+    from fastapi.testclient import TestClient
+    from ytdown_engine import app as service
+    from ytdown_engine.jobs import Job
+    monkeypatch.setattr(service, "checked_url", lambda u: u)
+    monkeypatch.setattr(service.settings, "temp_dir", str(tmp_path))
+    with TestClient(service.app, base_url="http://localhost") as client:
+        def fake_create(url, req):
+            job = Job(url, req, formats.build_plan(req), tmp_path)
+            job.status = "ready"
+            job.artifacts["main"] = tmp_path / "sample.mp4"
+            job.artifacts["main"].write_bytes(b"1234567")
+            service.manager.jobs[job.id] = job
+            return job
+        monkeypatch.setattr(service.manager, "create", fake_create)
+        r = client.post("/api/jobs", json={"url": "https://youtu.be/test", "photos": photos,
+                        "compat": False, "container": "webm", "options": {"gif": True}},
+                        headers={"User-Agent": ua})
+        job = service.manager.get(r.json()["job_id"])
+        assert job.req["photos"] and job.req["compat"] and not job.plan.to_gif
+        assert job.plan.merge_output_format == "mp4"
+        path = f"/api/jobs/{job.id}/file"
+        assert client.get(path).headers["content-disposition"].startswith("attachment")
+        preview = client.get(path + "?inline=true", headers={"Range": "bytes=1-3"})
+        assert preview.status_code == 206 and preview.content == b"234"
+        assert preview.headers["content-disposition"] == "inline"
+        assert job.delivered is None
