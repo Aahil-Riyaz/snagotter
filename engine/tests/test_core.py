@@ -501,3 +501,22 @@ def test_photos_guard_and_range_preview(tmp_path, monkeypatch, ua, photos):
         assert preview.status_code == 206 and preview.content == b"234"
         assert preview.headers["content-disposition"] == "inline"
         assert job.delivered is None
+        assert r.json()["job"]["parallel_ranges"] is True
+        # Reassemble uneven parts in file order, across the server read buffer.
+        data = bytes(range(256)) * 9001 + b"end"
+        job.artifacts["main"].write_bytes(data)
+        width = (len(data) + 3) // 4
+        parts = {}
+        for i in (3, 1, 2, 0):
+            start, end = i * width, min(len(data), (i + 1) * width) - 1
+            response = client.get(path, headers={"Range": f"bytes={start}-{end}",
+                                                 "Origin": "https://snagotter.vercel.app"})
+            assert response.status_code == 206
+            assert response.headers["content-range"] == f"bytes {start}-{end}/{len(data)}"
+            assert "content-range" in response.headers["access-control-expose-headers"]
+            parts[i] = response.content
+        assert b"".join(parts[i] for i in range(4)) == data
+        assert job.delivered is None
+        job.status = "merging"
+        assert client.get(path, headers={"Range": "bytes=0-10"}).status_code == 409
+        assert client.get(f"/api/jobs/{job.id}").json()["parallel_ranges"] is False
