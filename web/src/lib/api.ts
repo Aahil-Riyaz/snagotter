@@ -3,6 +3,8 @@
 // 2. a URL the user saved in settings
 // 3. VITE_ENGINE_URL (Vercel build) or http://127.0.0.1:8787
 
+import { isIOS } from "./util";
+
 export type Platform = "youtube" | "instagram" | "tiktok" | "x" | "facebook" | "other";
 export type Size = { bytes: number | null; approx: boolean };
 
@@ -262,7 +264,15 @@ async function resolveFacebookShare(url: string): Promise<string> {
 export const api = {
   doctor: () => call<Doctor>("/api/doctor"),
   info: async (url: string) => call<Media>("/api/info", { method: "POST", body: JSON.stringify({ url: await resolveFacebookShare(url) }) }),
-  createJob: async (req: JobRequest) => call<{ job_id: string; job: JobSnap }>("/api/jobs", { method: "POST", body: JSON.stringify({ ...req, url: await resolveFacebookShare(req.url) }) }),
+  createJob: async (req: JobRequest) => {
+    const photos = isIOS() && req.mode !== "audio";
+    return call<{ job_id: string; job: JobSnap }>("/api/jobs", {
+      method: "POST",
+      body: JSON.stringify({ ...req, url: await resolveFacebookShare(req.url), photos,
+        compat: photos || req.compat, container: photos ? "mp4" : req.container }),
+    });
+  },
+  job: (id: string) => call<JobSnap>(`/api/jobs/${id}`, { cache: "no-store", signal: AbortSignal.timeout(8000) }),
   cancel: (id: string) => call<{ ok: boolean }>(`/api/jobs/${id}`, { method: "DELETE" }),
   save: (id: string) => call<JobSnap>(`/api/jobs/${id}/save`, { method: "POST" }),
   update: (channel?: "stable" | "nightly") =>
@@ -280,32 +290,69 @@ export const api = {
     `${engineBase()}/api/jobs/${id}/file${artifact === "main" ? "" : `?artifact=${artifact}`}`,
 };
 
-/** Subscribe to a job's SSE stream. Reconnects quietly; returns an unsubscribe function. */
-export function watchJob(id: string, onSnap: (s: JobSnap) => void): () => void {
+/** WebKit can suspend an SSE connection without an error when the app backgrounds. */
+export function watchJob(id: string, onSnap: (s: JobSnap) => void, initial?: JobSnap): () => void {
   let es: EventSource | null = null;
+  let timer = 0;
   let closed = false;
-  let retry = 0;
-  const open = () => {
-    es = new EventSource(`${engineBase()}/api/jobs/${id}/events`);
-    es.addEventListener("job", (e) => {
-      retry = 0;
-      const snap = JSON.parse((e as MessageEvent).data) as JobSnap;
-      onSnap(snap);
-      if (snap.status === "ready" || snap.status === "failed" || snap.status === "cancelled") {
-        closed = true;
-        es?.close();
-      }
-    });
-    es.onerror = () => {
-      es?.close();
-      if (closed) return;
-      retry = Math.min(retry + 1, 6);
-      window.setTimeout(open, 500 * 2 ** retry);
-    };
-  };
-  open();
-  return () => {
+  let generation = 0;
+  const stop = () => {
     closed = true;
     es?.close();
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", resume);
+    window.removeEventListener("online", resume);
+    window.removeEventListener("pageshow", resume);
   };
+  const accept = (s: JobSnap) => {
+    if (closed) return;
+    onSnap(s);
+    if (["ready", "failed", "cancelled"].includes(s.status)) stop();
+  };
+  const schedule = (ms: number) => {
+    clearTimeout(timer);
+    if (!closed) timer = window.setTimeout(refresh, ms);
+  };
+  const open = () => {
+    if (closed) return;
+    const current = ++generation;
+    es?.close();
+    schedule(8000);
+    if (typeof EventSource === "undefined") return;
+    es = new EventSource(`${engineBase()}/api/jobs/${id}/events`);
+    es.addEventListener("job", (event) => {
+      if (current !== generation) return;
+      accept(JSON.parse((event as MessageEvent).data));
+      schedule(12000);
+    });
+    es.onerror = () => {
+      if (current !== generation) return;
+      es?.close();
+      schedule(1500);
+    };
+  };
+  async function refresh() {
+    if (closed) return;
+    const current = ++generation;
+    es?.close();
+    clearTimeout(timer);
+    try {
+      const snap = await api.job(id);
+      if (current !== generation || closed) return;
+      accept(snap);
+      open();
+    } catch (e) {
+      if (current !== generation || closed) return;
+      if (initial && e instanceof EngineError && [404, 410].includes(e.status)) {
+        accept({ ...initial, status: "failed", error: { ...offlineError, code: "expired",
+          title: "Download expired", hint: "Try again to prepare a fresh file." } });
+      } else schedule(3000);
+    }
+  }
+  function resume() { if (!document.hidden) void refresh(); }
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
+  window.addEventListener("pageshow", resume);
+  open();
+  return stop;
 }
