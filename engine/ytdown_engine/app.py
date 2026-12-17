@@ -156,6 +156,7 @@ class JobIn(BaseModel):
     container: Literal["mp4", "webm", "mkv"] | None = None
     max_height: int | None = None
     compat: bool = False
+    photos: bool = False
     convert: ConvertIn | None = None
     options: OptionsIn = OptionsIn()
     items: int | None = Field(default=None, ge=1, le=10000)
@@ -203,6 +204,8 @@ def _extract(url: str) -> dict:
                 if attempt == tries:
                     raise
         media = build_media(info, url)
+        if manager and media["kind"] == "single":
+            manager.remember(url, info, opts)
         return media if settings.local else drop_oversize(media, settings.max_filesize_mb * 1024 * 1024)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -250,9 +253,11 @@ async def api_create_job(body: JobIn, request: Request):
     url = checked_url(body.url)
     req = body.model_dump()
     req["url"] = url
-    if body.mode in ("av", "video") and re.search(r"iPhone|iPod|iPad", request.headers.get("user-agent", ""), re.I):
+    if body.mode in ("av", "video") and (body.photos or re.search(r"iPhone|iPod|iPad", request.headers.get("user-agent", ""), re.I)):
         req["photos"] = True
         req["compat"] = True
+        req["container"] = "mp4"
+        req["options"]["gif"] = False
     try:
         job = manager.create(url, req)
     except BadRequest as e:
@@ -308,17 +313,23 @@ _MIME = {".mp4": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
 
 
 @app.get("/api/jobs/{job_id}/file")
-async def api_job_file(job_id: str, artifact: Literal["main", "subtitles", "thumbnail"] = "main"):
+async def api_job_file(job_id: str, artifact: Literal["main", "subtitles", "thumbnail"] = "main",
+                       inline: bool = False):
     job = _job_or_404(job_id)
     if job.status != "ready" or artifact not in job.artifacts:
         raise HTTPException(409, detail="This file isn't ready.")
     path = job.artifacts[artifact]
     if not path.exists() or job.dir not in path.parents:
         raise HTTPException(410, detail="This file was already cleaned up.")
-    if artifact == "main":
-        job.delivered = time.time()
+    # iOS may request ranges or reopen the file from the share sheet. Keep the
+    # normal job lifetime for those requests, even after an interrupted transfer.
+    preview = inline and artifact == "main" and path.suffix.lower() == ".mp4"
+    def delivered():
+        if artifact == "main" and not job.req.get("photos") and not preview:
+            job.delivered = time.time()
     return FileResponse(path, media_type=_MIME.get(path.suffix.lower(), "application/octet-stream"),
-                        headers={"Content-Disposition": content_disposition(path.name),
+                        background=BackgroundTask(delivered),
+                        headers={"Content-Disposition": "inline" if preview else content_disposition(path.name),
                                  "Cache-Control": "no-store"})
 
 
