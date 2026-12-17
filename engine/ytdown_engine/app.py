@@ -72,8 +72,8 @@ class Guard(BaseHTTPMiddleware):
 
 
 app.add_middleware(CORSMiddleware, allow_origins=settings.origins, allow_credentials=False, allow_private_network=True,
-                   allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["content-type"],
-                   expose_headers=["content-disposition"], max_age=600)
+                   allow_methods=["GET", "POST", "PUT", "DELETE"], allow_headers=["content-type", "range"],
+                   expose_headers=["content-disposition", "content-range"], max_age=600)
 app.add_middleware(Guard)
 
 _hits: dict[str, deque] = defaultdict(deque)
@@ -327,10 +327,15 @@ async def api_job_file(job_id: str, artifact: Literal["main", "subtitles", "thum
     def delivered():
         if artifact == "main" and not job.req.get("photos") and not preview:
             job.delivered = time.time()
-    return FileResponse(path, media_type=_MIME.get(path.suffix.lower(), "application/octet-stream"),
-                        background=BackgroundTask(delivered),
-                        headers={"Content-Disposition": "inline" if preview else content_disposition(path.name),
-                                 "Cache-Control": "no-store"})
+    response = FileResponse(path, media_type=_MIME.get(path.suffix.lower(), "application/octet-stream"),
+                            background=BackgroundTask(delivered),
+                            headers={"Content-Disposition": "inline" if preview else content_disposition(path.name),
+                                     "Cache-Control": "no-store"})
+    # Use fewer thread-pool reads per large transfer. FileResponse still
+    # enforces byte ranges and awaits the client between each write.
+    if artifact == "main" and job.req.get("photos"):
+        response.chunk_size = 512 * 1024
+    return response
 
 
 @app.post("/api/jobs/{job_id}/save")
