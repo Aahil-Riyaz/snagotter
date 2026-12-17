@@ -20,6 +20,7 @@ type View =
   | { k: "batch"; ids: string[] };
 
 type Meta = JobMeta & { sub: string };
+const ACTIVE_JOB = "snagotter.activeJob";
 
 export default function App() {
   const [doctor, setDoctor] = useState<Doctor | null>(null);
@@ -36,7 +37,7 @@ export default function App() {
   const [starting, setStarting] = useState(false);
   const [recentItems, setRecent] = useState<RecentItem[]>(recent.list());
   const [dialog, setDialog] = useState<null | "settings" | "about" | "cookies">(null);
-  const [listCompat, setListCompat] = useState(prefs.get().compat);
+  const [listCompat, setListCompat] = useState(isIOS() || prefs.get().compat);
   const autoSaved = useRef(new Set<string>());
   const seen = useRef(new Set<string>());
   const unsub = useRef(new Map<string, () => void>());
@@ -106,9 +107,41 @@ export default function App() {
     setJobs((j) => ({ ...j, [r.job.id]: r.job }));
     setMeta((x) => ({ ...x, [r.job.id]: m }));
     setOrder((o) => [...o, r.job.id]);
-    unsub.current.set(r.job.id, watchJob(r.job.id, onSnap));
+    unsub.current.set(r.job.id, watchJob(r.job.id, onSnap, r.job));
     return r.job_id;
   }, [onSnap]);
+
+  // WebKit sometimes discards a backgrounded standalone app. Keep only this
+  // tab's last focused job and recheck its status before offering a file.
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!isIOS() || engine !== "ok" || restored.current) return;
+    restored.current = true;
+    if (pendingShare.current || focus || view.k !== "idle" || text) return;
+    let active = true;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(ACTIVE_JOB) || "null");
+      if (!saved?.meta || !/^[a-f0-9]{32}$/.test(saved.id)) return;
+      api.job(saved.id).then((snap) => {
+        if (!active || ["failed", "cancelled"].includes(snap.status)) return;
+        setMeta((m) => ({ ...m, [snap.id]: saved.meta }));
+        setOrder([snap.id]);
+        setText(snap.url);
+        setFocus(snap.id);
+        onSnap(snap);
+        if (snap.status !== "ready") unsub.current.set(snap.id, watchJob(snap.id, onSnap, snap));
+      }).catch(() => {});
+    } catch { /* Storage can be unavailable in private browsing. */ }
+    return () => { active = false; };
+  }, [engine, focus, view.k, text, onSnap]);
+
+  useEffect(() => {
+    if (!isIOS() || !restored.current) return;
+    try {
+      if (focus && meta[focus]) sessionStorage.setItem(ACTIVE_JOB, JSON.stringify({ id: focus, meta: meta[focus] }));
+      else sessionStorage.removeItem(ACTIVE_JOB);
+    } catch { /* Saving still works without session storage. */ }
+  }, [focus, meta, engine]);
 
   // ---------------------------------------------------------------- fetching
   const fetchInfo = useCallback(async (url: string, keepChoice?: SingleMedia["playlist_choice"]) => {
@@ -144,7 +177,7 @@ export default function App() {
     if (links.length === 1) return fetchInfo(links[0]);
     // batch: every link goes into the queue with the default choice
     setFocus(null);
-    const compat = prefs.get().compat;
+    const compat = isIOS() || prefs.get().compat;
     const ids: string[] = [];
     for (const url of links) {
       const p = PLATFORM_NAME[detect(url) ?? "other"];
@@ -303,7 +336,7 @@ export default function App() {
           job={focused} meta={m} local={local} autoSaved={autoSaved.current.has(focused.id)}
           title={focused.title ?? focused.url} sub={m.sub}
           onCancel={() => cancel(focused.id)}
-          onAgain={() => setFocus(null)}
+          onAgain={() => view.k === "idle" ? fetchInfo(focused.url) : setFocus(null)}
           onAction={(a) => {
             if (a === "save") { api.save(focused.id).then(onSnap).catch(() => {}); return; }
             if (a === "retry") { if (single) { setFocus(null); download(); } else fetchInfo(focused.url); return; }
