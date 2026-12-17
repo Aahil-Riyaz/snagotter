@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { ListMedia, SingleMedia } from "../lib/api";
-import { PLATFORM_NAME, cx, date, duration } from "../lib/util";
+import { PLATFORM_NAME, cx, date, duration, isIOS } from "../lib/util";
 
 export function Thumb({ src, aspect, dur, platform, small }: {
   src: string | null; aspect: string; dur?: number | null; platform: string; small?: boolean;
@@ -148,11 +148,11 @@ export function ListPicker({ media, compat, onCompat, onDownload }: {
             <option value="1080">Up to 1080p</option>
             <option value="720">Up to 720p</option>
             <option value="480">Up to 480p</option>
-            <option value="audio">Audio only, original</option>
-            <option value="mp3">Audio only, MP3 320</option>
+            {!isIOS() && <option value="audio">Audio only, original</option>}
+            {!isIOS() && <option value="mp3">Audio only, MP3 320</option>}
           </select>
         </label>
-        {q !== "audio" && q !== "mp3" && (
+        {!isIOS() && q !== "audio" && q !== "mp3" && (
           <button className="toggle" role="switch" aria-checked={compat} onClick={() => onCompat(!compat)}>
             <span className="track" aria-hidden="true" />Plays everywhere
           </button>
