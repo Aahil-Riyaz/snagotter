@@ -180,6 +180,7 @@ class Job:
             "percent": None if self.percent is None else round(self.percent, 1),
             "speed": self.speed, "eta": self.eta, "downloaded": self.downloaded, "total": self.total,
             "title": self.title, "uploader": self.uploader, "filename": self.filename, "size": self.size,
+            "parallel_ranges": self.status == "ready" and bool(self.req.get("photos")),
             "extras": [k for k in self.artifacts if k != "main"],
             "error": self.error, "saved_to": self.saved_to, "created": self.created,
         }
