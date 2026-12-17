@@ -135,6 +135,7 @@ def _rank(f: dict) -> tuple:
     return (
         "watermark" not in (f.get("format_note") or "").lower(),
         not proto.startswith("m3u8"),
+        _is_video(f) and _has_audio(f) and audio_codec(f.get("acodec")) == "AAC",
         bool(f.get("filesize") or f.get("filesize_approx")),
         f.get("tbr") or 0,
     )
@@ -151,6 +152,40 @@ def merge_container(codec: str, source_ext: str | None = None, audio: str | None
 
 
 # ----------------------------------------------------------------------------- audio
+
+def original_audio_formats(formats: list[dict], captions: dict | None = None) -> list[dict]:
+    """Select a language before comparing bitrates or pairing audio with video.
+
+    YouTube's default track can be a dub. yt-dlp marks original audio with
+    preference 10 and the localized default with 5. Preserve the assigned IDs.
+    """
+    tracks = [f for f in formats if _has_audio(f) and not _skip(f) and f.get("language")]
+    if not tracks:
+        return formats
+    original = {k[:-5].lower() for k in captions or {} if k.endswith("-orig")}
+
+    def score(f: dict) -> tuple:
+        lang = f["language"].lower()
+        note = (f.get("format_note") or "").lower()
+        pref = f.get("language_preference") or 0
+        return (
+            not lang.endswith("-desc") and "descriptive" not in note and "dubbed" not in note,
+            pref == 10 or bool(re.search(r"\boriginal\b", note)),
+            lang in original or lang.split("-")[0] in original,
+            lang.split("-")[0] == "en",
+            pref, "default" in note,
+        )
+
+    language = max(tracks, key=score)["language"].lower()
+    multilingual = len({f["language"].lower() for f in tracks}) > 1
+    # A progressive file with no language tag cannot be trusted on a dubbed video
+    # if we have separate original audio and video streams.
+    split = any(_is_video(f) and not _has_audio(f) and not _skip(f) for f in formats) and any(
+        not _is_video(f) and f["language"].lower() == language for f in tracks)
+    return [f for f in formats if not _has_audio(f)
+            or (f.get("language") or "").lower() == language
+            or (not f.get("language") and not (multilingual and split))]
+
 
 def audio_options(formats: list[dict], duration: float | None) -> list[dict]:
     best: dict[tuple, dict] = {}
@@ -362,6 +397,7 @@ def build_media(info: dict, url: str) -> dict:
 
     duration = info.get("duration")
     formats = info.get("formats") or ([info] if info.get("url") else [])
+    formats = original_audio_formats(formats, info.get("automatic_captions"))
     audio = audio_options(formats, duration)
     groups = video_groups(formats, duration, audio)
     has_audio = bool(audio) or any(v["muxed"] and v["audio_codec"] not in (None, "Unknown")
@@ -455,6 +491,9 @@ def build_plan(req: dict) -> Plan:
         elif fid:
             pair = f"{fid}+{aid}/" if aid else ""
             fmt = f"{pair}{fid}+ba/b{hf}"
+        elif req.get("photos"):
+            fmt = (f"bv[vcodec^=avc1]{hf}+ba[acodec^=mp4a]/b[vcodec^=avc1]{hf}/"
+                   f"bv[vcodec^=avc1]{hf}+ba/b[ext=mp4]{hf}/bv*{hf}+ba/b{hf}/bv*{hf}")
         elif compat:
             fmt = f"bv*[vcodec^=avc1]{hf}+ba[acodec^=mp4a]/b[ext=mp4]{hf}/bv*{hf}+ba/b"
         else:
