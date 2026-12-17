@@ -111,10 +111,11 @@ export function JobCard({ job, meta, local, onCancel, onAgain, onAction, autoSav
             {job.saved_to ? `Saved to ${job.saved_to}` : autoSaved ? `Sent to your browser's downloads${job.size ? `, ${bytes(job.size)}` : ""}.` : `${bytes(job.size)}, ready to save.`}
           </p>
           <div className="row-actions">
-            {isIOS() && <SaveToPhotos key={job.id} id={job.id} filename={job.filename} size={job.size} />}
-            <a className={cx("btn", isIOS() ? "btn-2" : "btn-1")} href={api.fileUrl(job.id)} download={job.filename ?? true}>
-              {isIOS() ? "Save to Files" : autoSaved ? "Download again" : "Save file"}
-            </a>
+            {isIOS() ? <IOSSave key={job.id} job={job} onExpired={() => onAction("retry")} /> : (
+              <a className="btn btn-1" href={api.fileUrl(job.id)} download={job.filename ?? true}>
+                {autoSaved ? "Download again" : "Save file"}
+              </a>
+            )}
             {local && !job.saved_to && (
               <button className="btn btn-2" onClick={() => onAction("save")}>Save to the SnagOtter folder</button>
             )}
@@ -224,64 +225,123 @@ export function Handles() {
   );
 }
 
-/** iPhone: load the finished file, then one tap opens the share sheet, where "Save Video" puts it in Photos.
- *  (Safari only allows sharing from a tap, so the file is fetched first and shared on the tap.) */
-function SaveToPhotos({ id, filename, size }: { id: string; filename: string | null; size: number | null }) {
+/** Use WebKit's native blob download. No temporary filesystem, JS byte arrays
+ * or extra trip to the server when switching between Photos and Files. */
+function IOSSave({ job, onExpired }: { job: JobSnap; onExpired: () => void }) {
+  const { id, filename, size } = job;
+  const video = mimeFor(filename) === "video/mp4";
+  const url = api.fileUrl(id);
   const [file, setFile] = useState<File | null>(null);
-  const [state, setState] = useState<"loading" | "ready" | "fallback" | "done">("loading");
-  const video = mimeFor(filename).startsWith("video/");
-  const [showHelp, setShowHelp] = useState(false);
+  const [percent, setPercent] = useState(0);
+  const [problem, setProblem] = useState<"download" | "expired" | "share" | null>(null);
+  const [attempt, setAttempt] = useState(0);
+  const supported = typeof navigator.share === "function";
   useEffect(() => {
-    const controller = new AbortController();
-    let root: FileSystemDirectoryHandle | undefined;
-    const temp = `snagotter-${crypto.randomUUID()}`;
+    if (!supported) return;
     let disposed = false;
-    const clean = () => root?.removeEntry(temp, { recursive: true }).catch(() => {});
-    async function prepare() {
-      if (!navigator.share) throw new Error("File sharing unavailable");
-      const response = await fetch(api.fileUrl(id), { signal: controller.signal });
-      if (!response.ok) throw new Error("Download unavailable");
-      const name = filename ?? "video.mp4";
-      let contents: Blob;
-      // Stream larger videos to browser storage instead of holding a second video in memory.
-      if ((size ?? 0) > 64 * 1024 ** 2 && response.body && navigator.storage?.getDirectory) {
-        root = await navigator.storage.getDirectory();
-        const dir = await root.getDirectoryHandle(temp, { create: true });
-        const handle = await dir.getFileHandle(name, { create: true });
-        if (typeof handle.createWritable === "function") {
-          const writer = await handle.createWritable();
-          await response.body.pipeTo(writer, { signal: controller.signal });
-          contents = await handle.getFile();
-        } else {
-          contents = await response.blob();
-        }
-      } else {
-        contents = await response.blob();
+    let xhr: XMLHttpRequest;
+    let timer = 0;
+    let retries = 0;
+    let lastProgress = Date.now();
+    function start() {
+      if (disposed) return;
+      setPercent(0);
+      lastProgress = Date.now();
+      xhr = new XMLHttpRequest();
+      xhr.open("GET", url);
+      xhr.responseType = "blob";
+      const failed = () => {
+        clearTimeout(timer);
+        if (disposed) return;
+        if (xhr.status === 404 || xhr.status === 410) setProblem("expired");
+        else if (retries++ === 0 && navigator.onLine) timer = window.setTimeout(start, 800);
+        else setProblem("download");
+      };
+      function watchdog() {
+        clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          xhr.abort();
+          failed();
+        }, 45000);
       }
-      const f = new File([contents], name, { type: mimeFor(name) });
-      if (navigator.canShare && !navigator.canShare({ files: [f] })) throw new Error("Unsupported file");
-      if (!disposed) { setFile(f); setState("ready"); }
+      xhr.onprogress = (e) => {
+        lastProgress = Date.now();
+        watchdog();
+        const total = e.total || size;
+        if (total) setPercent(Math.min(99, Math.floor(100 * e.loaded / total)));
+      };
+      xhr.onerror = xhr.ontimeout = failed;
+      xhr.onload = () => {
+        clearTimeout(timer);
+        if (disposed) return;
+        const blob = xhr.response as Blob | null;
+        if (xhr.status !== 200 || !blob?.size || (size && blob.size !== size) ||
+            (video && blob.type && !blob.type.startsWith("video/mp4"))) return failed();
+        try {
+          // Keep a single, unambiguous extension for the iOS share sheet.
+          const stem = filename?.replace(/\.[^.]+$/, "").replace(/[^\p{L}\p{N}-]+/gu, " ").slice(0, 64).trim();
+          const name = video ? (stem || "SnagOtter") + ".mp4" : filename || "SnagOtter";
+          setFile(new File([blob], name, { type: mimeFor(name) }));
+        } catch { setProblem("download"); }
+      };
+      watchdog();
+      xhr.send();
     }
-    prepare().catch(() => { if (!disposed) setState("fallback"); }).finally(() => { if (disposed) void clean(); });
-    return () => { disposed = true; controller.abort(); void clean(); };
-  }, [id, filename, size]);
+    function resume() {
+      if (!document.hidden && xhr.readyState !== XMLHttpRequest.DONE && Date.now() - lastProgress > 15000) {
+        clearTimeout(timer);
+        xhr.abort();
+        start();
+      }
+    }
+    start();
+    document.addEventListener("visibilitychange", resume);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
+      xhr.abort();
+    };
+  }, [url, filename, size, video, supported, attempt]);
+
+  // Share directly inside the tap. Waiting for a network operation first loses
+  // the user activation required by WebKit, especially in standalone mode.
   const share = async () => {
-    if (!file || state === "fallback") { setShowHelp(true); return; }
+    if (!file) return;
     try {
       await navigator.share({ files: [file] });
-      setState("done");
+      setProblem(null);
     } catch (error) {
-      if (!(error instanceof DOMException && error.name === "AbortError")) setShowHelp(true);
+      if ((error as Error)?.name !== "AbortError") setProblem("share");
     }
   };
+  if (problem === "expired") return <button className="btn btn-1" onClick={onExpired}>File expired · Prepare again</button>;
+  const label = video ? "Save to Photos" : "Save or share";
+  const preview = <a className={supported ? "btn btn-2" : "btn btn-1"} href={url + "?inline=true"} target="_blank" rel="noopener">
+    {supported ? "Open video" : "Open video for Photos"}
+  </a>;
+  const download = <a className="btn btn-2" href={url} target="_blank" rel="noopener" download={filename ?? true}>Save to Files</a>;
   return (
     <>
-      <button className="btn btn-1" onClick={share} disabled={state === "loading"}>
-        {state === "loading" ? (video ? "Preparing for Photos…" : "Preparing…") : state === "done" ? "Share again" : video ? "Save to Photos" : "Save or share"}
-      </button>
-      {showHelp && <p className="small" role="status">{video
-        ? "Tap Save to Files, then open the downloaded video in Files and choose Share → Save Video."
-        : "Tap Save to Files, then open the downloaded file in Files to share it."}</p>}
+      {supported && (problem === "download" ? (
+        <button className="btn btn-1" onClick={() => { setProblem(null); setAttempt((v) => v + 1); }}>
+          Retry {label}
+        </button>
+      ) : (
+        <button className="btn btn-1" onClick={share} disabled={!file}>
+          {file ? label : `${label} · ${percent}%`}
+        </button>
+      ))}
+      {file && video && !problem ? (
+        <button className="btn btn-2" onClick={share}>Save to Files</button>
+      ) : download}
+      {video && preview}
+      <p className="small" role="status">
+        {problem || !supported
+          ? video ? "Open the video and use Share → Save Video, or save the MP4 to Files." : "Use Save to Files to download the file."
+          : !file ? "Downloading to this device. Keep SnagOtter open."
+          : video ? "Choose Save Video for Photos or Save to Files in the share sheet." : "Choose Save to Files in the share sheet."}
+      </p>
     </>
   );
 }
