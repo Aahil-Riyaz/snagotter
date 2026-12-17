@@ -16,10 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import yt_dlp
+from yt_dlp.postprocessor import PostProcessor
 from yt_dlp.utils import DownloadCancelled, download_range_func
 
 from . import doctor, errors
-from .formats import Plan, build_plan, quality_label, safe_plan, short_side
+from .formats import Plan, build_plan, original_audio_formats, quality_label, safe_plan, short_side
 from .names import build_filename
 from .settings import Settings
 
@@ -184,11 +185,22 @@ class Job:
         }
 
 
+class OriginalAudio(PostProcessor):
+    def run(self, info):
+        # After yt-dlp disambiguates duplicate IDs but before it applies the
+        # selector. This also covers playlists, stale selections and retries.
+        formats = info.get("formats")
+        if isinstance(formats, list):
+            formats[:] = original_audio_formats(formats, info.get("automatic_captions"))
+        return [], info
+
+
 class JobManager:
     def __init__(self, settings: Settings, cookies: CookieStore) -> None:
         self.settings = settings
         self.cookies = cookies
         self.jobs: dict[str, Job] = {}
+        self._recent: dict[str, tuple[float, dict]] = {}
         self.pool = ThreadPoolExecutor(max_workers=settings.max_concurrent, thread_name_prefix="ytdown-job")
         self.root = Path(settings.temp_dir)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -197,6 +209,38 @@ class JobManager:
         threading.Thread(target=self._sweeper, daemon=True, name="ytdown-sweeper").start()
 
     # ------------------------------------------------------------------ public API
+    def remember(self, url: str, info: dict, opts: dict) -> None:
+        """Reuse public metadata once, avoiding another trip to the source site."""
+        site = _site_of(url)
+        if (self.settings.local or site == "other" or site in self.settings.rotate_sites
+                or opts.get("cookiefile") or info.get("cookies") or info.get("entries") is not None
+                or info.get("live_status") in ("is_live", "is_upcoming") or info.get("is_live")
+                or not info.get("formats") or (info.get("duration") or 0) > self.settings.max_duration_s):
+            return
+        # Keep only server-extracted metadata. Never send signed URLs to a client.
+        data = {k: info[k] for k in ("id", "title", "webpage_url", "extractor", "extractor_key",
+                "duration", "uploader", "channel", "http_headers", "_format_sort_fields") if k in info}
+        tracks = original_audio_formats(info["formats"], info.get("automatic_captions"))
+        data["formats"] = [f for f in tracks if f.get("ext") != "mhtml" and not f.get("has_drm")
+                           and not f.get("fragments") and not f.get("cookies")]
+        if not data["formats"] or len(json.dumps(data)) > 1_500_000:
+            return
+        with self._lock:
+            if len(self._recent) >= 16:
+                self._recent.pop(next(iter(self._recent)))
+            self._recent[url] = (time.monotonic() + 120, data)
+
+    def _take_recent(self, job: Job) -> dict | None:
+        if (job.req.get("mode") != "av" or job.req.get("items") or job.plan.extra
+                or job.plan.postprocessors or job.plan.to_gif or not job.req.get("format_id")):
+            return None
+        with self._lock:
+            expiry, info = self._recent.pop(job.url, (0, None))
+        if not info or time.monotonic() >= expiry:
+            return None
+        ids = {f.get("format_id") for f in info["formats"]}
+        return info if all(not x or x in ids for x in (job.req["format_id"], job.req.get("audio_id"))) else None
+
     def create(self, url: str, req: dict) -> Job:
         plan = build_plan(req)  # raises formats.BadRequest
         if self.disk_usage() > self.settings.max_temp_bytes:
@@ -347,17 +391,81 @@ class JobManager:
         for p in job.dir.iterdir():
             shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
 
+    def _download_pair(self, job: Job, opts: dict, info: dict) -> bool:
+        """Fetch direct AVC/AAC tracks together. Leave manifests and conversions to yt-dlp."""
+        tracks = {f["format_id"]: f for f in info["formats"]}
+        video = tracks.get(job.req.get("format_id"))
+        audio = tracks.get(job.req.get("audio_id"))
+        if (job.req.get("muxed") or not video or not audio or not job.req.get("photos")
+                or not (video.get("vcodec") or "").startswith("avc1") or video.get("acodec") != "none"
+                or not (audio.get("acodec") or "").startswith("mp4a") or audio.get("vcodec") != "none"
+                or any(f.get("protocol") != "https" or not f.get("filesize") for f in (video, audio))
+                or video["filesize"] + audio["filesize"] > opts["max_filesize"]):
+            return False
+        total = video["filesize"] + audio["filesize"]
+        counts = [0, 0]
+        lock = threading.Lock()
+
+        def fetch(index: int, track: dict, path: Path):
+            def progress(d):
+                with lock:
+                    if d.get("status") in ("downloading", "finished"):
+                        counts[index] = d.get("downloaded_bytes") or counts[index]
+                        self._progress_hook(job, {"status": "downloading", "info_dict": info,
+                                                 "downloaded_bytes": sum(counts), "total_bytes": total,
+                                                 "speed": d.get("speed")})
+            with yt_dlp.YoutubeDL({**opts, "progress_hooks": [progress]}, auto_init=False) as dl:
+                ok, _ = dl.dl(str(path), {**info, **track})
+                if not ok or path.stat().st_size != track["filesize"]:
+                    raise OSError("Incomplete media track")
+
+        part = job.dir / "part"
+        part.mkdir(exist_ok=True)
+        v, a = part / "video.mp4", part / "audio.m4a"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(fetch, 0, video, v), pool.submit(fetch, 1, audio, a)]
+            for future in futures:
+                future.result()
+        if job.cancel.is_set():
+            raise DownloadCancelled("Cancelled by user")
+        self._set(job, "merging", percent=None)
+        subprocess.run([self._ffmpeg(), "-v", "error", "-y", "-i", str(v), "-i", str(a),
+                        "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart",
+                        str(job.dir / "merged.mp4")], check=True, capture_output=True,
+                       timeout=600, creationflags=_NO_WINDOW)
+        info.update(width=video.get("width"), height=video.get("height"), acodec=audio["acodec"])
+        return True
+
     def _run(self, job: Job) -> None:
         if job.cancel.is_set():
             return self._finish(job, "cancelled")
         self._set(job, "fetching")
         try:
             opts = self._ydl_opts(job)
+            recent = self._take_recent(job)
             retried_403 = used_safe = False
             tries_left = attempts_for(self.settings, job.url) - 1
             while True:
                 try:
+                    if recent:
+                        try:
+                            info = recent
+                            if not self._download_pair(job, opts, info):
+                                with yt_dlp.YoutubeDL(opts) as ydl:
+                                    info = ydl.sanitize_info(ydl.process_ie_result(info, download=True))
+                            break
+                        except DownloadCancelled:
+                            raise
+                        except Exception:
+                            # Expired signed URLs or unsupported cached data. Re-extract once.
+                            recent = None
+                            self._clear_dir(job)
+                            if job.cancel.is_set():
+                                raise
+                            self._set(job, "fetching", percent=None)
+                            opts = self._ydl_opts(job)
                     with yt_dlp.YoutubeDL(opts) as ydl:
+                        ydl.add_post_processor(OriginalAudio(ydl), when="pre_process")
                         info = ydl.extract_info(job.url, download=True)
                         info = ydl.sanitize_info(info)
                     break
@@ -396,9 +504,7 @@ class JobManager:
             elif (job.req.get("compat") and job.req.get("mode") in ("av", "video")
                   and (job.req.get("photos") or main.suffix.lower() in (".mp4", ".mkv", ".webm", ".mov"))):
                 vcodec, acodec, pixels = self._codecs(main)
-                # Only short, up-to-1080p videos: converting 4K or long videos would take too long on a
-                # small server; those stay in their original codec, still in an MP4.
-                w, h = self._probe_size(main)
+                w, h = (info.get("width"), info.get("height")) if info.get("height") else self._probe_size(main)
                 small = (short_side(w, h) or 0) <= 1080 and (info.get("duration") or 0) <= 15 * 60
                 copy_video = vcodec == "h264" and pixels in ("yuv420p", "yuvj420p")
                 needs_mp4 = (job.req.get("photos") or _site_of(job.url) == "instagram") and (
@@ -406,6 +512,15 @@ class JobManager:
                 if needs_mp4 or (vcodec and vcodec != "h264" and small):
                     self._set(job, "converting", percent=None)
                     main = self._to_h264(main, acodec, copy_video)
+                    if job.req.get("photos"):
+                        vcodec, acodec, pixels = self._codecs(main)
+                if job.req.get("photos"):
+                    if (main.suffix.lower() != ".mp4" or vcodec != "h264"
+                            or pixels not in ("yuv420p", "yuvj420p") or acodec not in (None, "aac")):
+                        raise RuntimeError("Unable to prepare this video for Photos.")
+                    if job.req.get("mode") == "av" and not acodec and (
+                            job.req.get("audio_id") or info.get("acodec") not in (None, "none")):
+                        raise RuntimeError("The requested audio track was missing.")
             self._collect_extras(job, main)
             label = self._label(job, info, main)
             final = job.dir / build_filename(info.get("title"), info.get("uploader") or info.get("channel"),
@@ -565,6 +680,8 @@ class JobManager:
         # never picked up is deleted after ttl_seconds.
         while not self._stop.wait(20):
             now = time.time()
+            with self._lock:
+                self._recent = {k: v for k, v in self._recent.items() if v[0] > time.monotonic()}
             ttl = self.settings.ttl_seconds
             keep = self.settings.keep_after_download_s
             for job in list(self.jobs.values()):
